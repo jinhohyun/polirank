@@ -78,6 +78,25 @@ BLOCKED_PROFANITY_WORDS = (
     "씨발", "시발", "병신", "개새끼", "미친놈", "미친년", "존나", "씹새", "애미", "죽어라"
 )
 
+# 목록 응답에서 빼는 상세 전용 필드 (T-20261206-66, 2026-12-06)
+# 목록 카드·필터·정렬·카운트는 이 필드를 쓰지 않는다. 상세 모달은 GET /api/members/{id}
+# 한 번으로 같은 내용을 받아온다(1명당 약 14,775B). 7개는 원문 JSON과 파싱본이 두 번씩
+# 실리던 중복이고, 나머지 4개 *_json 도 keywords·staff_info 파싱본과 같은 내용이라
+# '같은 내용 두 번 실림'을 없애기 위해 함께 뺀다. DB·시드 데이터는 그대로 둔다.
+LIST_RESPONSE_OMIT_FIELDS = (
+    "weekly_stats_json",
+    "weekly_stats",
+    "recent_bills_json",
+    "recent_bills",
+    "recent_news_json",
+    "recent_news_items",
+    "recent_news_titles",
+    "keywords_json",
+    "staff_advisors_4th_json",
+    "staff_secretaries_5th_json",
+    "staff_assistants_6to9th_json",
+)
+
 
 def _sha256(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
@@ -398,6 +417,8 @@ def list_members(
             (m.get("fandom_score") or 0) or (m.get("controversy_score") or 0)
             or (m.get("hidden_gem_score") or 0)
         )
+        for _omit in LIST_RESPONSE_OMIT_FIELDS:
+            m.pop(_omit, None)
         cleaned.append(m)
 
     return {

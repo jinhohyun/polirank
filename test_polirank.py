@@ -898,6 +898,109 @@ class TestPoliRankV3(unittest.TestCase):
         finally:
             db_module.DB_PATH = db_path_backup
 
+    # ── T-20261206-66: 목록 응답 경량화 · 첫 화면 로딩 계약 ──────────────────────
+    def test_17_api_members_list_omits_detail_only_fields(self):
+        """목록 응답 계약: 상세 전용 7필드 + 중복 원문 *_json 4필드가 실리지 않는다."""
+        res = self.client.get("/api/members")
+        self.assertEqual(res.status_code, 200)
+        payload = res.json()
+        self.assertEqual(payload["status"], "success")
+
+        detail_only = [
+            "weekly_stats_json", "weekly_stats",
+            "recent_bills_json", "recent_bills",
+            "recent_news_json", "recent_news_items", "recent_news_titles",
+            # 같은 내용이 두 번 실리지 않도록 원문 JSON 사본도 뺀다(파싱본 keywords·staff_info 만 유지).
+            "keywords_json", "staff_advisors_4th_json",
+            "staff_secretaries_5th_json", "staff_assistants_6to9th_json",
+        ]
+        for member in payload["members"]:
+            for field in detail_only:
+                self.assertNotIn(field, member, f"list payload still carries {field} ({member['id']})")
+        # 목록이 실제로 쓰는 필드는 남아 있어야 한다(카드·필터·정렬).
+        first = payload["members"][0]
+        for field in ["id", "name", "party", "district", "total_score", "rank", "keywords", "staff_info", "avatar_url"]:
+            self.assertIn(field, first)
+        self.assertIsInstance(first["keywords"], list)
+        self.assertIsInstance(first["staff_info"], dict)
+        print(f"[PASS] list payload omits {len(detail_only)} detail-only fields, keeps card/filter fields.")
+
+    def test_18_api_members_list_payload_under_800kb(self):
+        """목록 응답 바이트가 800,000B 이하다(299명 시드 기준, 회귀 상한)."""
+        res = self.client.get("/api/members")
+        self.assertEqual(res.status_code, 200)
+        size = len(res.content)
+        self.assertLessEqual(size, 800_000, f"/api/members is {size}B (> 800,000B)")
+        print(f"[PASS] /api/members payload = {size}B (<= 800,000B)")
+
+    def test_19_api_members_count_matches_members_length(self):
+        """count 가 299 이고 members 길이와 같다(필터 전 전체 목록)."""
+        res = self.client.get("/api/members")
+        payload = res.json()
+        self.assertEqual(payload["count"], 299)
+        self.assertEqual(payload["count"], len(payload["members"]))
+        # 정당 필터를 걸어도 count 는 그 응답의 길이와 같다.
+        res_party = self.client.get("/api/members?party=" + "더불어민주당")
+        party_payload = res_party.json()
+        self.assertEqual(party_payload["count"], len(party_payload["members"]))
+        self.assertGreater(party_payload["count"], 0)
+        print(f"[PASS] count == len(members) == 299 (party filter count={party_payload['count']}).")
+
+    def test_20_api_member_detail_sections_and_unknown_id_404(self):
+        """상세 응답이 7개 섹션을 돌려주고, 없는 id 는 404 다."""
+        res = self.client.get("/api/members")
+        member_id = res.json()["members"][0]["id"]
+
+        detail_res = self.client.get(f"/api/members/{member_id}")
+        self.assertEqual(detail_res.status_code, 200)
+        detail = detail_res.json()
+        for section in [
+            "weekly_stats_json", "weekly_stats",
+            "recent_bills_json", "recent_bills",
+            "recent_news_json", "recent_news_items", "recent_news_titles",
+        ]:
+            self.assertIn(section, detail, f"detail payload is missing {section}")
+        self.assertIsInstance(detail["weekly_stats"], dict)
+        self.assertIsInstance(detail["recent_bills"], list)
+        self.assertIsInstance(detail["recent_news_items"], list)
+        self.assertIsInstance(detail["recent_news_titles"], list)
+        self.assertGreater(len(detail["recent_news_titles"]), 0)
+
+        missing = self.client.get("/api/members/does-not-exist-000")
+        self.assertEqual(missing.status_code, 404)
+        print(f"[PASS] detail sections present for {detail['name']} ({len(detail_res.content)}B), unknown id -> 404.")
+
+    def test_21_first_paint_html_has_no_zero_count_and_no_person_defaults(self):
+        """첫 화면 HTML: '0명' 확정 문구 0 · 로딩 문구·스켈레톤·aria-busy 존재 · 모달 인물 기본값 0."""
+        res = self.client.get("/")
+        self.assertEqual(res.status_code, 200)
+        html = res.text
+
+        # 1) 첫 페인트에 '0명'을 확정하는 <strong>0</strong> 이 없다.
+        self.assertNotIn(">0</strong>", html)
+        self.assertNotIn('id="filter-result-count" class="text-sky-600 dark:text-sky-400 font-bold">0<', html)
+
+        # 2) 로딩 문구·스켈레톤·aria-busy 가 마크업에 있다.
+        self.assertIn('id="members-count-status"', html)
+        self.assertIn("의원 목록을 불러오는 중", html)
+        self.assertIn('id="members-count-summary" class="hidden"', html)
+        self.assertIn('aria-busy="true"', html)
+        self.assertGreaterEqual(html.count('data-skeleton="1"'), 6)
+        self.assertLessEqual(html.count('data-skeleton="1"'), 12)
+
+        # 3) 숨은 상세 모달에 특정 인물 기본값이 남아 있지 않다.
+        for person_text in ["박찬대", "朴贊大", "인천 연수구갑", "국회운영위원회", "3,420회", "92.5"]:
+            self.assertNotIn(person_text, html, f"modal still hardcodes {person_text}")
+        self.assertIn('id="detail-modal"', html)
+        self.assertIn('aria-hidden="true"', html)
+
+        # 4) app.js 에 로딩 3분기·재시도·타임아웃·회원별 상세 캐시가 있다(회귀 고정).
+        js = self.client.get("/static/app.js").text
+        for marker in ["members-retry-btn", "AbortController", "memberDetailCache", "setMembersErrorState", "fetchMemberDetail"]:
+            self.assertIn(marker, js)
+        print("[PASS] first paint HTML: loading copy + skeletons + aria-busy, no '0' counters, no person defaults.")
+
+
 
 if __name__ == "__main__":
     unittest.main()
