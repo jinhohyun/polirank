@@ -133,7 +133,8 @@ function toggleLanguage(lang) {
     const select = document.getElementById('lang-select');
     if (select) select.value = lang;
     updateUILabels();
-    filterAndRenderMembers();
+    // 언어 변경/가중치 적용은 서버 재조회 없이 현재 목록을 다시 그린다(T-77)
+    applyFiltersAndRender();
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -156,6 +157,8 @@ const cheerInFlight = new Set();
 let officeSession = { authenticated: false, username: null, role: null, member_id: null, office_name: null };
 // 상세 모달 응답 캐시 — 같은 의원을 다시 열 때 재요청 0 (T-20261206-66)
 const memberDetailCache = new Map();
+// 모달을 열었다 닫는 사이에 상세 응답이 늦게 도착해 모달을 다시 열어 버리지 않도록 하는 순서표 (T-77)
+let modalRequestSeq = 0;
 
 function escapeHtml(str) {
     if (str === null || str === undefined) return '';
@@ -1142,14 +1145,98 @@ async function fetchMemberDetail(memberId) {
     return data;
 }
 
+// 모달 상세 로딩·실패 안내 영역 1곳 — index.html 을 고치지 않고 JS 로 만든다(T-77).
+// 의원 개요 카드 바로 위에 붙으므로 모달을 열자마자 보이고, 상세가 오면 숨긴다.
+function ensureModalDetailNotice() {
+    const existing = document.getElementById('modal-detail-notice');
+    if (existing) return existing;
+    const nameEl = document.getElementById('modal-member-name');
+    const metaBlock = nameEl ? (nameEl.closest('.flex-1') || nameEl.parentElement) : null;
+    const overviewCard = metaBlock ? metaBlock.parentElement : null;
+    const body = overviewCard ? overviewCard.parentElement : null;
+    if (!body) return null;
+    const notice = document.createElement('div');
+    notice.id = 'modal-detail-notice';
+    notice.className = 'hidden';
+    body.insertBefore(notice, overviewCard);
+    return notice;
+}
+
+// 'loading' 상태의 한 줄 표시만 담당한다. 완료 시에는 숨긴다.
+function setModalDetailNotice(kind) {
+    const notice = ensureModalDetailNotice();
+    if (!notice) return;
+    if (kind === 'loading') {
+        notice.className = 'px-1 py-0.5 text-xs font-semibold text-slate-500 dark:text-slate-400';
+        notice.textContent = '상세 정보를 불러오는 중…';
+        return;
+    }
+    notice.className = 'hidden';
+    notice.textContent = '';
+}
+
+// 목록 레코드로 모달의 개요 영역을 먼저 채운다(T-77). 상세 응답이 오면 renderMemberModal 이 덮어쓴다.
+// 목록에 없는 값(주간 통계·최근 법안·최근 뉴스 등)은 비워 두고, 가짜 기본값을 넣지 않는다.
+function fillModalFromListMember(member) {
+    currentMember = member;
+    isModalPhotoView = false;
+
+    const setText = (id, value) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = value;
+    };
+    const matchedMember = allMembers.find(m => m.id === member.id);
+    const modalRankText = (matchedMember && matchedMember.current_display_rank_text)
+        ? matchedMember.current_display_rank_text
+        : `${member.total_rank || 1}위`;
+
+    setText('modal-rank-badge', modalRankText);
+    setText('modal-member-name', member.name || '');
+    setText('modal-hanja-name', member.hanja_name || '');
+    setText('modal-age', member.age ? `${member.age}세` : '');
+    setText('modal-district', member.district || '');
+    const roleLabel = member.committee_role_label || (member.committee_role === 'chair' ? '위원장' : member.committee_role === 'secretary' ? '간사' : '위원');
+    setText('modal-committee', member.committee ? `${member.committee} (${roleLabel})` : '');
+    // 목록에 점수가 실려 오지 않으면 숫자를 지어내지 않고 '…' 로 둔다.
+    setText('modal-total-score', member.total_score ?? '…');
+    setText('modal-tier-badge', member.tier ? `${member.tier} TIER` : '');
+    setText('modal-terms-badge', member.terms ? `${member.terms}선` : '');
+    setText('modal-quote', member.quote || '');
+
+    const partyBadge = document.getElementById('modal-party-badge');
+    if (partyBadge) {
+        partyBadge.textContent = member.party || '';
+        if (member.party_color) partyBadge.style.backgroundColor = member.party_color;
+    }
+
+    const keywordsElem = document.getElementById('modal-keywords');
+    if (keywordsElem) {
+        keywordsElem.innerHTML = Array.isArray(member.keywords)
+            ? member.keywords.map(kw => `<span class="px-2 py-0.5 rounded-md bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold">${escapeHtml(kw)}</span>`).join(' ')
+            : '';
+    }
+
+    if (member.avatar_url) renderModalAvatar();
+}
+
 // Open Deep-Dive Modal
 // 목록 응답은 상세 전용 섹션(주간 통계·최근 법안·최근 뉴스)을 싣지 않는다(T-20261206-66).
 // 모달을 열 때 GET /api/members/{id} 를 1회만 요청하고, 회원별로 캐시해 재열기 요청은 0이다.
-// 상세 조회가 실패하면 목록에 이미 있는 정보로 모달을 열고, 상세 섹션만 '불러오지 못했습니다'로 둔다.
+// 목록에 있는 의원이면 상세 응답을 기다리지 않고 모달을 먼저 열고, 상세는 뒤에서 채운다(T-77).
 async function openModal(memberId) {
     const listMember = allMembers.find(m => m.id === memberId) || null;
     let member = memberDetailCache.get(memberId) || null;
     let detailUnavailable = false;
+
+    // (T-77) 클릭 즉시 반응: 상세 요청을 보내기 전에 목록 데이터로 모달을 연다.
+    const requestSeq = ++modalRequestSeq;
+    if (listMember && !member) {
+        fillModalFromListMember(listMember);
+        setModalDetailNotice('loading');
+        detailModal.classList.remove('hidden');
+        detailModal.setAttribute('aria-hidden', 'false');
+        document.body.style.overflow = 'hidden';
+    }
 
     if (!member) {
         try {
@@ -1159,8 +1246,12 @@ async function openModal(memberId) {
             console.error('Failed to load member detail', err);
             detailUnavailable = true;
             member = listMember ? { ...listMember } : null;
+            // 모달은 열려 있으니, 모달 밖에서도 보이는 한 줄 안내를 남긴다(T-77).
+            if (listMember) showToast('의원 정보를 불러오는 데 실패했습니다.', 'error');
         }
     }
+    // 기다리는 사이 모달을 닫았거나 다른 의원을 열었으면 화면을 건드리지 않는다(상세는 캐시에만 남긴다).
+    if (requestSeq !== modalRequestSeq) return;
     if (!member) {
         showToast('의원 정보를 불러오는 데 실패했습니다. 잠시 후 다시 시도해 주세요.', 'error');
         return;
@@ -1172,11 +1263,30 @@ async function openModal(memberId) {
         console.error('Failed to open modal', err);
         showToast('의원 정보를 불러오는 데 실패했습니다.', 'error');
     }
+
+    if (detailUnavailable) {
+        // 상세만 실패: 모달은 목록 데이터로 열어 둔 채, 그 자리에 오류 1줄과 '다시 시도'를 보여 준다(T-77).
+        const notice = ensureModalDetailNotice();
+        if (notice) {
+            notice.className = 'flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs font-semibold text-rose-700 dark:text-rose-300';
+            notice.innerHTML = '';
+            const msg = document.createElement('span');
+            msg.textContent = '상세 정보를 불러오지 못했습니다.';
+            const retryBtn = document.createElement('button');
+            retryBtn.type = 'button';
+            retryBtn.textContent = '다시 시도';
+            retryBtn.className = 'px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold transition-colors';
+            retryBtn.onclick = () => openModal(memberId);
+            notice.appendChild(msg);
+            notice.appendChild(retryBtn);
+        }
+    }
 }
 
 function renderMemberModal(member, detailUnavailable = false) {
     currentMember = member;
     isModalPhotoView = false;
+    setModalDetailNotice('hide');
 
     const matchedMember = allMembers.find(m => m.id === member.id);
     const modalRankText = (matchedMember && matchedMember.current_display_rank_text) ? matchedMember.current_display_rank_text : `${member.total_rank || 1}위`;
@@ -1346,6 +1456,7 @@ function renderModalStaffInfo(member) {
 
 // Close Modal
 function closeModal() {
+    modalRequestSeq += 1;
     detailModal.classList.add('hidden');
     detailModal.setAttribute('aria-hidden', 'true');
     document.body.style.overflow = 'auto';
@@ -2525,7 +2636,8 @@ async function applyCustomWeights() {
                     if (matched) matched.total_score = updated.total_score;
                 });
                 closeCustomWeightModal();
-                filterAndRenderMembers();
+                // 언어 변경/가중치 적용은 서버 재조회 없이 현재 목록을 다시 그린다(T-77)
+                applyFiltersAndRender();
                 alert('✨ 나만의 맞춤형 가중치가 즉시 적용되었습니다!');
             }
         }

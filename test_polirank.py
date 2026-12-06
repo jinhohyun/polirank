@@ -2,6 +2,7 @@
 PoliRank v3.2 - 6대 핵심 축, 14대 실제 공공 팩트 지표, 재미 랭킹 격리 및 3중 중복 응원 방지 검증 테스트
 """
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -1000,6 +1001,335 @@ class TestPoliRankV3(unittest.TestCase):
             self.assertIn(marker, js)
         print("[PASS] first paint HTML: loading copy + skeletons + aria-busy, no '0' counters, no person defaults.")
 
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T-20261206-77: static/app.js 정적 계약 테스트
+#   브라우저·웹서버 없이 파일 한 장만 읽는다(표준 라이브러리 re·os 만 사용, 새 의존성 0).
+#   목적: ⑴ 정의 없는 함수 호출(ReferenceError) 재유입 차단 ⑵ 모달 즉시 열기 계약 고정.
+# ─────────────────────────────────────────────────────────────────────────────
+
+APP_JS_PATH = os.path.join(CURRENT_DIR, "static", "app.js")
+
+# 브라우저·외부 런타임이 주는 전역 함수 이름. 여기 없고 app.js 안에 정의도 없는 이름을
+# 호출하면 C1 이 실패한다. 카드 T-77 이 준 목록에, 현재 파일에서 실제로 쓰이는 전역
+# (AbortController·Chart·Map·Set·Error·Boolean·String 등)을 실측해 더했다.
+BROWSER_GLOBALS = frozenset({
+    "document", "window", "navigator", "console", "fetch",
+    "setTimeout", "setInterval", "clearTimeout", "clearInterval",
+    "requestAnimationFrame", "cancelAnimationFrame",
+    "alert", "confirm", "prompt",
+    "localStorage", "sessionStorage",
+    "JSON", "Object", "Array", "Math", "Number", "String", "Boolean", "Date",
+    "Promise", "Map", "Set", "WeakMap", "Error", "URL", "URLSearchParams",
+    "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI",
+    "parseInt", "parseFloat", "isNaN", "isFinite",
+    "crypto", "FileReader", "Blob", "FormData", "CustomEvent", "Event",
+    "IntersectionObserver", "Image", "Audio", "AbortController",
+    "Chart",  # Chart.js CDN 전역
+})
+
+JS_KEYWORDS = frozenset({
+    "if", "for", "while", "switch", "catch", "return", "typeof", "new", "await",
+    "delete", "throw", "in", "of", "do", "else", "try", "finally", "case", "void",
+    "yield", "super", "this", "class", "const", "let", "var", "function",
+    "instanceof", "with", "default", "export", "import",
+})
+
+# 정규식 리터럴이 시작될 수 있는 앞 글자('=' 뒤 '/.../' 등)
+_REGEX_PREV_CHARS = "(,=:[!&|?{};+-*%~^<>"
+
+
+def _skip_js_literal(source, i):
+    """i 가 주석·문자열·템플릿·정규식의 시작이면 그 끝 다음 위치를 돌려준다. 아니면 -1."""
+    n = len(source)
+    ch = source[i]
+    nxt = source[i + 1] if i + 1 < n else ""
+    if ch == "/" and nxt == "/":
+        while i < n and source[i] != "\n":
+            i += 1
+        return i
+    if ch == "/" and nxt == "*":
+        i += 2
+        while i < n - 1 and not (source[i] == "*" and source[i + 1] == "/"):
+            i += 1
+        return min(i + 2, n)
+    if ch in ("'", '"'):
+        quote = ch
+        i += 1
+        while i < n:
+            if source[i] == "\\":
+                i += 2
+                continue
+            if source[i] == quote:
+                return i + 1
+            i += 1
+        return n
+    if ch == "`":
+        i += 1
+        while i < n:
+            if source[i] == "\\":
+                i += 2
+                continue
+            if source[i] == "`":
+                return i + 1
+            if source[i] == "$" and i + 1 < n and source[i + 1] == "{":
+                # ${ ... } 안은 코드다 — 중첩 문자열·템플릿을 건너뛰며 짝 중괄호까지
+                i += 2
+                depth = 1
+                while i < n and depth:
+                    c = source[i]
+                    if c in "/'\"`":
+                        inner = _skip_js_literal(source, i)
+                        if inner != -1:
+                            i = inner
+                            continue
+                    if c == "{":
+                        depth += 1
+                    elif c == "}":
+                        depth -= 1
+                    i += 1
+                continue
+            i += 1
+        return n
+    if ch == "/":
+        prev = ""
+        j = i - 1
+        while j >= 0 and source[j].isspace():
+            j -= 1
+        if j >= 0:
+            prev = source[j]
+        if prev == "" or prev in _REGEX_PREV_CHARS:
+            i += 1
+            in_class = False
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == "[":
+                    in_class = True
+                elif source[i] == "]":
+                    in_class = False
+                elif source[i] == "/" and not in_class:
+                    i += 1
+                    break
+                i += 1
+            while i < n and source[i].isalpha():
+                i += 1
+            return i
+    return -1
+
+
+def _blank_js_literals(source):
+    """주석·문자열·템플릿의 '글자'를 지워 코드만 남긴 사본을 만든다.
+
+    템플릿 리터럴의 ${...} 안쪽은 코드이므로 남긴다. 함수 이름 수집(C1)에만 쓴다.
+    """
+    out = []
+    i, n = 0, len(source)
+    while i < n:
+        ch = source[i]
+        if ch in "/'\"`":
+            if ch == "`":
+                i += 1
+                while i < n:
+                    if source[i] == "\\":
+                        i += 2
+                        continue
+                    if source[i] == "`":
+                        i += 1
+                        break
+                    if source[i] == "$" and i + 1 < n and source[i + 1] == "{":
+                        depth = 1
+                        k = i + 2
+                        start = k
+                        while k < n and depth:
+                            c = source[k]
+                            if c in "/'\"`":
+                                inner = _skip_js_literal(source, k)
+                                if inner != -1:
+                                    k = inner
+                                    continue
+                            if c == "{":
+                                depth += 1
+                            elif c == "}":
+                                depth -= 1
+                            k += 1
+                        out.append(" " + _blank_js_literals(source[start:k - 1]) + " ")
+                        i = k
+                        continue
+                    i += 1
+                out.append(" ")
+                continue
+            end = _skip_js_literal(source, i)
+            if end == -1:
+                out.append(ch)
+                i += 1
+                continue
+            out.append(" ")
+            i = end
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _defined_names(code):
+    names = set(re.findall(r"\bfunction\s+([A-Za-z_$][\w$]*)\s*\(", code))
+    names |= set(re.findall(
+        r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|\()", code))
+    names |= set(re.findall(r"\bclass\s+([A-Za-z_$][\w$]*)\b", code))
+    return names
+
+
+def _undefined_calls(source):
+    """정의도 없고 브라우저 전역도 아닌 이름의 호출 목록(=ReferenceError 후보)."""
+    code = _blank_js_literals(source)
+    defined = _defined_names(code)
+    called = set(re.findall(
+        r"(?<![\w$.])(?<!function )([A-Za-z_$][\w$]*)\s*\(", code))
+    return sorted(
+        name for name in called
+        if name not in defined and name not in BROWSER_GLOBALS and name not in JS_KEYWORDS
+    )
+
+
+def _function_body(source, name):
+    """`function name(...) { ... }` 본문을 원문 그대로(문자열 포함) 잘라낸다."""
+    match = re.search(r"\bfunction\s+" + re.escape(name) + r"\s*\(", source)
+    if not match:
+        return ""
+    start = source.find("{", match.end())
+    if start == -1:
+        return ""
+    depth = 0
+    i = start
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch in "/'\"`":
+            end = _skip_js_literal(source, i)
+            if end != -1:
+                i = end
+                continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start + 1:i]
+        i += 1
+    return ""
+
+
+# 수정 전(commit 4394c0e = 8f0ae8f + PR #3 머지) app.js 의 두 함수 원문.
+# C5 는 "이 테스트가 실제 버그를 잡는가"를 스스로 증명하기 위해 이 사본을 넣어 본다.
+LEGACY_APP_JS_SNIPPET = """
+function toggleLanguage(lang) {
+    currentLang = lang;
+    localStorage.setItem('polirank_lang', lang);
+    const select = document.getElementById('lang-select');
+    if (select) select.value = lang;
+    updateUILabels();
+    filterAndRenderMembers();
+}
+
+async function applyCustomWeights() {
+    try {
+        const resp = await fetch('/api/custom-rankings');
+        if (resp.ok) {
+            closeCustomWeightModal();
+            filterAndRenderMembers();
+            alert('나만의 맞춤형 가중치가 즉시 적용되었습니다!');
+        }
+    } catch (err) {
+        console.error('Custom ranking error', err);
+    }
+}
+"""
+
+
+class TestAppJsContract(unittest.TestCase):
+    """static/app.js 정적 계약 — T-20261206-77(언어 토글·가중치 적용 ReferenceError, 모달 즉시 열기)."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(APP_JS_PATH, encoding="utf-8") as fh:
+            cls.source = fh.read()
+        cls.open_modal_body = _function_body(cls.source, "openModal")
+
+    # C1 ─ 정의 없는 호출 0건
+    def test_c1_no_undefined_function_calls(self):
+        unknown = _undefined_calls(self.source)
+        self.assertEqual(
+            unknown, [],
+            "static/app.js 에 정의도 전역도 없는 함수 호출이 있다: " + ", ".join(unknown)
+        )
+
+    # C2 ─ 죽은 이름 0건
+    def test_c2_dead_function_name_is_gone(self):
+        self.assertNotIn("filterAndRenderMembers", self.source)
+
+    # C3 ─ 언어 토글이 기존 렌더 함수를 부른다
+    def test_c3_toggle_language_rerenders_list(self):
+        body = _function_body(self.source, "toggleLanguage")
+        self.assertTrue(body, "toggleLanguage 본문을 찾지 못했다")
+        self.assertIn("applyFiltersAndRender()", body)
+        self.assertNotIn("filterAndRenderMembers", body)
+
+    # C4 ─ 가중치 적용이 '죽은 호출 → 알림' 순서가 아니다
+    def test_c4_apply_custom_weights_alerts_after_live_render(self):
+        body = _function_body(self.source, "applyCustomWeights")
+        self.assertTrue(body, "applyCustomWeights 본문을 찾지 못했다")
+        dead_at = body.find("filterAndRenderMembers")
+        alert_at = body.find("alert(")
+        self.assertFalse(
+            dead_at != -1 and alert_at > dead_at,
+            "가중치 적용이 죽은 함수 호출 뒤에 알림을 띄우는 구조로 되돌아갔다"
+        )
+        self.assertIn("applyFiltersAndRender()", body)
+        self.assertGreaterEqual(alert_at, 0)
+
+    # C5 ─ 검출력: 수정 전 원문을 넣으면 C1 이 실패해야 한다
+    def test_c5_contract_detects_the_legacy_bug(self):
+        legacy_unknown = _undefined_calls(LEGACY_APP_JS_SNIPPET)
+        self.assertIn(
+            "filterAndRenderMembers", legacy_unknown,
+            "정적 계약이 수정 전 app.js 의 ReferenceError 를 잡지 못한다(테스트 무력)"
+        )
+        # 같은 사본이 현재 파일에는 남아 있지 않다.
+        self.assertNotIn("filterAndRenderMembers", self.source)
+
+    # C6 ─ 목록 데이터로 모달을 먼저 연다(상세 fetch 보다 앞)
+    def test_c6_modal_opens_before_detail_fetch(self):
+        body = self.open_modal_body
+        self.assertTrue(body, "openModal 본문을 찾지 못했다")
+        open_at = body.find("detailModal.classList.remove('hidden')")
+        fetch_at = body.find("fetchMemberDetail(")
+        if fetch_at == -1:
+            fetch_at = body.find("fetch(")
+        self.assertGreaterEqual(open_at, 0, "openModal 이 모달을 여는 코드가 없다")
+        self.assertGreaterEqual(fetch_at, 0, "openModal 이 상세를 요청하지 않는다")
+        self.assertLess(open_at, fetch_at, "모달이 상세 응답 뒤에 열린다(즉시 열기 계약 위반)")
+        # 목록 레코드를 먼저 찾고, 그 값으로 개요를 채운다.
+        self.assertIn("allMembers.find", body)
+        self.assertIn("fillModalFromListMember(", body)
+
+    # C7 ─ 상세 실패 시 모달은 열린 채 '다시 시도'
+    def test_c7_modal_failure_keeps_modal_and_offers_retry(self):
+        body = self.open_modal_body
+        self.assertIn("다시 시도", body)
+        self.assertIn("openModal(", body)
+        self.assertIn("의원 정보를 불러오는 데 실패했습니다.", body)  # 기존 토스트 유지
+        self.assertIn("detailUnavailable", body)
+
+    # 보조 계약: 모달 하단 오류 안내는 index.html 을 고치지 않고 JS 로 만든다
+    def test_c8_detail_notice_is_created_in_js(self):
+        self.assertIn("modal-detail-notice", self.source)
+        self.assertIn("ensureModalDetailNotice", self.source)
+        with open(os.path.join(CURRENT_DIR, "static", "index.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertNotIn("modal-detail-notice", html)
 
 
 if __name__ == "__main__":
