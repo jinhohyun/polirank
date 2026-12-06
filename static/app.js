@@ -4,6 +4,9 @@
 
 // Global State
 const PAGE_SIZE = 36;
+// 목록·상세 요청 타임아웃(10초). 느린 회선에서 '영원히 로딩'을 만들지 않는다. (T-20261206-66)
+const MEMBERS_FETCH_TIMEOUT_MS = 10000;
+const MEMBER_DETAIL_TIMEOUT_MS = 10000;
 let currentLang = localStorage.getItem('polirank_lang') || 'ko';
 let allMembers = [];
 let filteredMembers = [];
@@ -151,6 +154,8 @@ const CHEER_STORAGE_KEY = 'polirank_cheered_members';
 let cheeredSet = new Set();
 const cheerInFlight = new Set();
 let officeSession = { authenticated: false, username: null, role: null, member_id: null, office_name: null };
+// 상세 모달 응답 캐시 — 같은 의원을 다시 열 때 재요청 0 (T-20261206-66)
+const memberDetailCache = new Map();
 
 function escapeHtml(str) {
     if (str === null || str === undefined) return '';
@@ -166,6 +171,11 @@ function escapeHtml(str) {
 const membersGrid = document.getElementById('members-grid');
 const filterResultCount = document.getElementById('filter-result-count');
 const displayShowingCount = document.getElementById('display-showing-count');
+const membersCountStatus = document.getElementById('members-count-status');
+const membersCountStatusText = document.getElementById('members-count-status-text');
+const membersCountSummary = document.getElementById('members-count-summary');
+// 첫 응답 전 스켈레톤 마크업을 보관해 두었다가, 다시 시도할 때 같은 모양으로 되살린다.
+const membersSkeletonHtml = membersGrid ? membersGrid.innerHTML : '';
 const loadMoreContainer = document.getElementById('load-more-container');
 const btnLoadMore = document.getElementById('btn-load-more');
 const btnLoadMoreText = document.getElementById('btn-load-more-text');
@@ -262,21 +272,110 @@ function updatePartyCounts(partyCounts) {
     });
 }
 
-// Fetch Members List
-async function loadMembers() {
+// Fetch with timeout (AbortController)
+async function fetchWithTimeout(url, timeoutMs) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-        displayedCount = PAGE_SIZE;
-        showAllMode = false;
+        return await fetch(url, { signal: controller.signal });
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+// Loading / loaded / error 상태를 카운터 자리와 그리드에 반영한다.
+function setMembersLoadingState() {
+    if (membersCountStatus) membersCountStatus.classList.remove('hidden');
+    if (membersCountSummary) membersCountSummary.classList.add('hidden');
+    if (membersCountStatusText) membersCountStatusText.textContent = '의원 목록을 불러오는 중…';
+    if (membersGrid) {
+        membersGrid.setAttribute('aria-busy', 'true');
+        if (!membersGrid.querySelector('.member-card')) membersGrid.innerHTML = membersSkeletonHtml;
+    }
+    if (loadMoreContainer) loadMoreContainer.classList.add('hidden');
+}
+
+function setMembersLoadedState() {
+    if (membersCountStatus) membersCountStatus.classList.add('hidden');
+    if (membersCountSummary) membersCountSummary.classList.remove('hidden');
+    if (membersGrid) membersGrid.setAttribute('aria-busy', 'false');
+}
+
+// 실패 시: 카운터를 '0명'으로 두지 않고 오류 문구 + 다시 시도 버튼을 보여준다.
+function setMembersErrorState(message) {
+    if (membersCountSummary) membersCountSummary.classList.add('hidden');
+    if (membersCountStatus) membersCountStatus.classList.remove('hidden');
+    if (membersCountStatusText) membersCountStatusText.textContent = message || '의원 목록을 불러오지 못했습니다';
+    if (loadMoreContainer) loadMoreContainer.classList.add('hidden');
+    if (!membersGrid) return;
+    membersGrid.setAttribute('aria-busy', 'false');
+    membersGrid.innerHTML = `
+        <div class="col-span-full py-16 text-center space-y-3">
+            <i class="fa-solid fa-triangle-exclamation text-4xl text-rose-400"></i>
+            <p class="text-sm font-semibold text-slate-600 dark:text-slate-300">의원 목록을 불러오지 못했습니다.</p>
+            <p class="text-xs text-slate-400">네트워크 상태를 확인한 뒤 다시 시도해 주세요.</p>
+            <button type="button" id="members-retry-btn" onclick="retryLoadMembers()" class="px-4 py-2 rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-500 text-white transition-all">
+                <i class="fa-solid fa-rotate-right mr-1"></i>다시 시도
+            </button>
+        </div>`;
+}
+
+// 다시 시도: 재요청 중에는 버튼을 비활성화해 중복 요청을 막는다.
+function retryLoadMembers() {
+    const btn = document.getElementById('members-retry-btn');
+    if (btn) {
+        btn.disabled = true;
+        btn.classList.add('opacity-60', 'cursor-not-allowed');
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1"></i>다시 시도 중…';
+    }
+    loadMembers();
+}
+
+let membersLoading = false;
+// 요청 중에 정렬·정당을 다시 고르면 그 선택을 잃지 않도록, 끝난 뒤 최신 조건으로 한 번 더 부른다.
+let pendingMembersReload = false;
+
+// Fetch Members List
+// 3분기: ⑴ status === 'success' → 렌더 ⑵ 그 밖의 status → 오류 UI ⑶ 예외·타임아웃 → 오류 UI
+async function loadMembers() {
+    if (membersLoading) {
+        pendingMembersReload = true;
+        return;
+    }
+    membersLoading = true;
+    displayedCount = PAGE_SIZE;
+    showAllMode = false;
+    setMembersLoadingState();
+    try {
         const url = `/api/members?sort_by=${currentSort}&party=${encodeURIComponent(currentParty)}`;
-        const res = await fetch(url);
+        const res = await fetchWithTimeout(url, MEMBERS_FETCH_TIMEOUT_MS);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        if (data.status === 'success') {
-            allMembers = data.members;
-            applyFiltersAndRender();
+        if (!data || data.status !== 'success' || !Array.isArray(data.members)) {
+            console.error('Members response is not success', data && data.status);
+            setMembersErrorState('의원 목록을 불러오지 못했습니다');
+            showToast('의원 데이터를 불러오지 못했습니다. 다시 시도해 주세요.', 'error');
+            return;
         }
+        allMembers = data.members;
+        applyFiltersAndRender();
+        setMembersLoadedState();
     } catch (err) {
         console.error('Failed to load members', err);
+        setMembersErrorState(err && err.name === 'AbortError' ? '응답이 없어 불러오지 못했습니다' : '의원 목록을 불러오지 못했습니다');
         showToast('의원 데이터를 불러오는 중 오류가 발생했습니다.', 'error');
+    } finally {
+        membersLoading = false;
+        const btn = document.getElementById('members-retry-btn');
+        if (btn) {
+            btn.disabled = false;
+            btn.classList.remove('opacity-60', 'cursor-not-allowed');
+            btn.innerHTML = '<i class="fa-solid fa-rotate-right mr-1"></i>다시 시도';
+        }
+        if (pendingMembersReload) {
+            pendingMembersReload = false;
+            loadMembers();
+        }
     }
 }
 
@@ -891,6 +990,13 @@ function syncMemberCheerCount(memberId, serverCount, fandomScore = null) {
             currentMember.fandom_score = fandomScore;
         }
     }
+    const cachedDetail = memberDetailCache.get(memberId);
+    if (cachedDetail) {
+        cachedDetail.cheer_count = numericCount;
+        if (fandomScore !== null && fandomScore !== undefined) {
+            cachedDetail.fandom_score = fandomScore;
+        }
+    }
     document.querySelectorAll(`.cheer-label-${memberId}`).forEach(el => {
         el.textContent = numericCount;
     });
@@ -1028,115 +1134,146 @@ function cheerCurrentModalMember(e) {
     handleCheer(e, currentMember.id);
 }
 
+async function fetchMemberDetail(memberId) {
+    const res = await fetchWithTimeout(`/api/members/${encodeURIComponent(memberId)}`, MEMBER_DETAIL_TIMEOUT_MS);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data || !data.id) throw new Error('unexpected detail payload');
+    return data;
+}
+
 // Open Deep-Dive Modal
+// 목록 응답은 상세 전용 섹션(주간 통계·최근 법안·최근 뉴스)을 싣지 않는다(T-20261206-66).
+// 모달을 열 때 GET /api/members/{id} 를 1회만 요청하고, 회원별로 캐시해 재열기 요청은 0이다.
+// 상세 조회가 실패하면 목록에 이미 있는 정보로 모달을 열고, 상세 섹션만 '불러오지 못했습니다'로 둔다.
 async function openModal(memberId) {
+    const listMember = allMembers.find(m => m.id === memberId) || null;
+    let member = memberDetailCache.get(memberId) || null;
+    let detailUnavailable = false;
+
+    if (!member) {
+        try {
+            member = await fetchMemberDetail(memberId);
+            memberDetailCache.set(memberId, member);
+        } catch (err) {
+            console.error('Failed to load member detail', err);
+            detailUnavailable = true;
+            member = listMember ? { ...listMember } : null;
+        }
+    }
+    if (!member) {
+        showToast('의원 정보를 불러오는 데 실패했습니다. 잠시 후 다시 시도해 주세요.', 'error');
+        return;
+    }
+
     try {
-        const res = await fetch(`/api/members/${memberId}`);
-        const member = await res.json();
-        if (!member) return;
-
-        currentMember = member;
-        isModalPhotoView = false;
-
-        const matchedMember = allMembers.find(m => m.id === member.id);
-        const modalRankText = (matchedMember && matchedMember.current_display_rank_text) ? matchedMember.current_display_rank_text : `${member.total_rank || 1}위`;
-        document.getElementById('modal-rank-badge').textContent = modalRankText;
-        document.getElementById('modal-member-name').textContent = member.name;
-        document.getElementById('modal-hanja-name').textContent = member.hanja_name || '';
-        document.getElementById('modal-age').textContent = member.age ? `${member.age}세` : '';
-        document.getElementById('modal-district').textContent = member.district;
-        const roleLabel = member.committee_role_label || (member.committee_role === 'chair' ? '위원장' : member.committee_role === 'secretary' ? '간사' : '위원');
-        document.getElementById('modal-committee').textContent = `${member.committee} (${roleLabel})`;
-        document.getElementById('modal-total-score').textContent = member.total_score;
-        document.getElementById('modal-tier-badge').textContent = `${member.tier} TIER`;
-        document.getElementById('modal-terms-badge').textContent = `${member.terms}선`;
-        
-        // Fun elements
-        document.getElementById('modal-quote').textContent = member.quote || '국민을 위한 의정 활동에 전념하겠습니다.';
-        document.getElementById('modal-media-mentions').textContent = `🔥 언론 언급 ${(member.media_mentions || 1200).toLocaleString()}회`;
-        
-        const keywordsElem = document.getElementById('modal-keywords');
-        if (keywordsElem && member.keywords) {
-            keywordsElem.innerHTML = member.keywords.map(kw => `<span class="px-2 py-0.5 rounded-md bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold">${kw}</span>`).join(' ');
-        }
-
-        const funBadgesElem = document.getElementById('modal-fun-badges');
-        if (funBadgesElem) {
-            funBadgesElem.innerHTML = `
-                <span class="px-2 py-0.5 rounded-md bg-rose-500/10 text-rose-500 border border-rose-500/25 text-[11px] font-bold" title="종합점수 미반영">❤️ 팬덤 ${member.fandom_score ?? 0}</span>
-                <span class="px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-500 border border-amber-500/25 text-[11px] font-bold" title="종합점수 미반영">🔥 핫이슈 ${member.controversy_score ?? 0}°C</span>
-                <span class="px-2 py-0.5 rounded-md bg-cyan-500/10 text-cyan-500 border border-cyan-500/25 text-[11px] font-bold" title="종합점수 미반영">💎 숨은고수 ${member.hidden_gem_score ?? 0}</span>
-            `;
-        }
-
-        const partyBadge = document.getElementById('modal-party-badge');
-        partyBadge.textContent = member.party;
-        partyBadge.style.backgroundColor = member.party_color;
-
-        renderModalAvatar();
-
-        // 6-Stat Bars (v3.0 6 Axes)
-        const commScore = member.committee_score ?? member.attendance_score ?? 0;
-        const bipScore = member.bipartisan_score ?? 0;
-
-        document.getElementById('stat-pass-val').textContent = `${member.passed_score}점`;
-        document.getElementById('stat-pass-bar').style.width = `${member.passed_score}%`;
-
-        document.getElementById('stat-vot-val').textContent = `${member.voting_rate}% (${member.voting_score}점)`;
-        document.getElementById('stat-vot-bar').style.width = `${member.voting_score}%`;
-
-        document.getElementById('stat-leg-val').textContent = `${member.legislation_score}점`;
-        document.getElementById('stat-leg-bar').style.width = `${member.legislation_score}%`;
-
-        document.getElementById('stat-bip-val').textContent = `${bipScore}점`;
-        document.getElementById('stat-bip-bar').style.width = `${bipScore}%`;
-
-        document.getElementById('stat-comm-val').textContent = `${commScore}점`;
-        document.getElementById('stat-comm-bar').style.width = `${commScore}%`;
-
-        document.getElementById('stat-pol-val').textContent = `${member.policy_score}점`;
-        document.getElementById('stat-pol-bar').style.width = `${member.policy_score}%`;
-
-        renderModalFactSheet14(member);
-        renderModalNews(member);
-        renderModalStaffInfo(member);
-
-        const modalDonationAccount = (member.donation_account || '').trim();
-        const modalAccEl = document.getElementById('modal-donation-account');
-        if (modalAccEl) {
-            if (modalDonationAccount) {
-                modalAccEl.textContent = modalDonationAccount;
-            } else {
-                modalAccEl.innerHTML = '<a href="https://give.go.kr" target="_blank" rel="noopener noreferrer" class="hover:underline">선관위 정치후원금센터에서 확인</a>';
-            }
-        }
-        const modalCopyBtn = document.getElementById('modal-copy-account-btn');
-        if (modalCopyBtn) {
-            modalCopyBtn.classList.toggle('hidden', !modalDonationAccount);
-        }
-        document.getElementById('modal-cheer-count').textContent = member.cheer_count;
-        updateCheerButtonsUI(member.id);
-
-        const verifiedBadge = document.getElementById('modal-verified-badge');
-        if (verifiedBadge) {
-            if (Number(member.is_verified_office) === 1) {
-                verifiedBadge.classList.remove('hidden');
-            } else {
-                verifiedBadge.classList.add('hidden');
-            }
-        }
-        renderModalOfficeNotice(member);
-
-        renderModalBills(member.recent_bills || []);
-        renderRadarChart(member);
-        loadModalComments(member.id);
-
-        detailModal.classList.remove('hidden');
-        document.body.style.overflow = 'hidden';
+        renderMemberModal(member, detailUnavailable);
     } catch (err) {
         console.error('Failed to open modal', err);
         showToast('의원 정보를 불러오는 데 실패했습니다.', 'error');
     }
+}
+
+function renderMemberModal(member, detailUnavailable = false) {
+    currentMember = member;
+    isModalPhotoView = false;
+
+    const matchedMember = allMembers.find(m => m.id === member.id);
+    const modalRankText = (matchedMember && matchedMember.current_display_rank_text) ? matchedMember.current_display_rank_text : `${member.total_rank || 1}위`;
+    document.getElementById('modal-rank-badge').textContent = modalRankText;
+    document.getElementById('modal-member-name').textContent = member.name;
+    document.getElementById('modal-hanja-name').textContent = member.hanja_name || '';
+    document.getElementById('modal-age').textContent = member.age ? `${member.age}세` : '';
+    document.getElementById('modal-district').textContent = member.district;
+    const roleLabel = member.committee_role_label || (member.committee_role === 'chair' ? '위원장' : member.committee_role === 'secretary' ? '간사' : '위원');
+    document.getElementById('modal-committee').textContent = `${member.committee} (${roleLabel})`;
+    document.getElementById('modal-total-score').textContent = member.total_score;
+    document.getElementById('modal-tier-badge').textContent = `${member.tier} TIER`;
+    document.getElementById('modal-terms-badge').textContent = `${member.terms}선`;
+    
+    // Fun elements
+    document.getElementById('modal-quote').textContent = member.quote || '국민을 위한 의정 활동에 전념하겠습니다.';
+    document.getElementById('modal-media-mentions').textContent = `🔥 언론 언급 ${(member.media_mentions || 1200).toLocaleString()}회`;
+    
+    const keywordsElem = document.getElementById('modal-keywords');
+    if (keywordsElem && member.keywords) {
+        keywordsElem.innerHTML = member.keywords.map(kw => `<span class="px-2 py-0.5 rounded-md bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold">${kw}</span>`).join(' ');
+    }
+
+    const funBadgesElem = document.getElementById('modal-fun-badges');
+    if (funBadgesElem) {
+        funBadgesElem.innerHTML = `
+            <span class="px-2 py-0.5 rounded-md bg-rose-500/10 text-rose-500 border border-rose-500/25 text-[11px] font-bold" title="종합점수 미반영">❤️ 팬덤 ${member.fandom_score ?? 0}</span>
+            <span class="px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-500 border border-amber-500/25 text-[11px] font-bold" title="종합점수 미반영">🔥 핫이슈 ${member.controversy_score ?? 0}°C</span>
+            <span class="px-2 py-0.5 rounded-md bg-cyan-500/10 text-cyan-500 border border-cyan-500/25 text-[11px] font-bold" title="종합점수 미반영">💎 숨은고수 ${member.hidden_gem_score ?? 0}</span>
+        `;
+    }
+
+    const partyBadge = document.getElementById('modal-party-badge');
+    partyBadge.textContent = member.party;
+    partyBadge.style.backgroundColor = member.party_color;
+
+    renderModalAvatar();
+
+    // 6-Stat Bars (v3.0 6 Axes)
+    const commScore = member.committee_score ?? member.attendance_score ?? 0;
+    const bipScore = member.bipartisan_score ?? 0;
+
+    document.getElementById('stat-pass-val').textContent = `${member.passed_score}점`;
+    document.getElementById('stat-pass-bar').style.width = `${member.passed_score}%`;
+
+    document.getElementById('stat-vot-val').textContent = `${member.voting_rate}% (${member.voting_score}점)`;
+    document.getElementById('stat-vot-bar').style.width = `${member.voting_score}%`;
+
+    document.getElementById('stat-leg-val').textContent = `${member.legislation_score}점`;
+    document.getElementById('stat-leg-bar').style.width = `${member.legislation_score}%`;
+
+    document.getElementById('stat-bip-val').textContent = `${bipScore}점`;
+    document.getElementById('stat-bip-bar').style.width = `${bipScore}%`;
+
+    document.getElementById('stat-comm-val').textContent = `${commScore}점`;
+    document.getElementById('stat-comm-bar').style.width = `${commScore}%`;
+
+    document.getElementById('stat-pol-val').textContent = `${member.policy_score}점`;
+    document.getElementById('stat-pol-bar').style.width = `${member.policy_score}%`;
+
+    renderModalFactSheet14(member, { unavailable: detailUnavailable });
+    renderModalNews(member, { unavailable: detailUnavailable });
+    renderModalStaffInfo(member);
+
+    const modalDonationAccount = (member.donation_account || '').trim();
+    const modalAccEl = document.getElementById('modal-donation-account');
+    if (modalAccEl) {
+        if (modalDonationAccount) {
+            modalAccEl.textContent = modalDonationAccount;
+        } else {
+            modalAccEl.innerHTML = '<a href="https://give.go.kr" target="_blank" rel="noopener noreferrer" class="hover:underline">선관위 정치후원금센터에서 확인</a>';
+        }
+    }
+    const modalCopyBtn = document.getElementById('modal-copy-account-btn');
+    if (modalCopyBtn) {
+        modalCopyBtn.classList.toggle('hidden', !modalDonationAccount);
+    }
+    document.getElementById('modal-cheer-count').textContent = member.cheer_count;
+    updateCheerButtonsUI(member.id);
+
+    const verifiedBadge = document.getElementById('modal-verified-badge');
+    if (verifiedBadge) {
+        if (Number(member.is_verified_office) === 1) {
+            verifiedBadge.classList.remove('hidden');
+        } else {
+            verifiedBadge.classList.add('hidden');
+        }
+    }
+    renderModalOfficeNotice(member);
+
+    renderModalBills(member.recent_bills || [], { unavailable: detailUnavailable });
+    renderRadarChart(member);
+    loadModalComments(member.id);
+
+    detailModal.classList.remove('hidden');
+    detailModal.setAttribute('aria-hidden', 'false');
+    document.body.style.overflow = 'hidden';
 }
 
 // Toggle Staff List Panel in Modal
@@ -1210,12 +1347,42 @@ function renderModalStaffInfo(member) {
 // Close Modal
 function closeModal() {
     detailModal.classList.add('hidden');
+    detailModal.setAttribute('aria-hidden', 'true');
     document.body.style.overflow = 'auto';
     currentMember = null;
     if (radarChartInstance) {
         radarChartInstance.destroy();
         radarChartInstance = null;
     }
+    clearModalContent();
+}
+
+// 모달을 닫으면 인물별 값·목록을 비워, 숨은 모달에 특정 의원 텍스트가 남지 않게 한다.
+const MODAL_PERSON_TEXT_IDS = [
+    'modal-rank-badge', 'modal-party-badge', 'modal-tier-badge', 'modal-terms-badge',
+    'modal-media-mentions', 'modal-member-name', 'modal-hanja-name', 'modal-age',
+    'modal-district', 'modal-committee', 'modal-quote', 'modal-total-score',
+    'stat-pass-val', 'stat-vot-val', 'stat-leg-val', 'stat-bip-val', 'stat-comm-val', 'stat-pol-val',
+    'modal-news-meta'
+];
+const MODAL_SECTION_IDS = [
+    'modal-keywords', 'modal-fun-badges', 'modal-fact-sheet-grid', 'modal-committees-tags',
+    'modal-news-list', 'modal-bills-list', 'modal-comments-feed', 'modal-avatar-container'
+];
+
+function clearModalContent() {
+    MODAL_PERSON_TEXT_IDS.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = '';
+    });
+    MODAL_SECTION_IDS.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = '';
+    });
+    ['stat-pass-bar', 'stat-vot-bar', 'stat-leg-bar', 'stat-bip-bar', 'stat-comm-bar', 'stat-pol-bar'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.style.width = '0%';
+    });
 }
 
 // Toggle Modal Avatar (Cartoon vs Real Photo)
@@ -1242,9 +1409,14 @@ function renderModalAvatar() {
 }
 
 // Render Recent Bills in Modal
-function renderModalBills(bills) {
+function renderModalBills(bills, { unavailable = false } = {}) {
     const list = document.getElementById('modal-bills-list');
     if (!list) return;
+
+    if (unavailable) {
+        list.innerHTML = `<p class="text-xs text-rose-500 py-2"><i class="fa-solid fa-circle-exclamation mr-1"></i>최근 법안 정보를 불러오지 못했습니다.</p>`;
+        return;
+    }
 
     if (!bills || bills.length === 0) {
         list.innerHTML = `<p class="text-xs text-slate-400 py-2">최근 등록된 대표발의 법안 정보가 없습니다.</p>`;
@@ -1296,10 +1468,16 @@ function toggleFactSheet() {
 }
 
 // Render 14 Detailed Public Fact Metrics in Modal
-function renderModalFactSheet14(member) {
+function renderModalFactSheet14(member, { unavailable = false } = {}) {
     const grid = document.getElementById('modal-fact-sheet-grid');
     const commTags = document.getElementById('modal-committees-tags');
     if (!grid) return;
+
+    if (unavailable) {
+        grid.innerHTML = `<div class="col-span-full p-3 rounded-xl bg-rose-500/5 border border-rose-500/20 text-xs text-rose-500 font-semibold"><i class="fa-solid fa-circle-exclamation mr-1"></i>주간 통계를 불러오지 못했습니다.</div>`;
+        if (commTags) commTags.innerHTML = '';
+        return;
+    }
 
     const fs = member.fact_sheet_14 || {};
     const ws = member.weekly_stats || {};
@@ -1366,10 +1544,16 @@ function renderModalFactSheet14(member) {
 }
 
 // Render Recent 30d News Headlines in Modal
-function renderModalNews(member) {
+function renderModalNews(member, { unavailable = false } = {}) {
     const list = document.getElementById('modal-news-list');
     const meta = document.getElementById('modal-news-meta');
     if (!list) return;
+
+    if (unavailable) {
+        if (meta) meta.textContent = '';
+        list.innerHTML = `<p class="text-xs text-rose-500 py-2"><i class="fa-solid fa-circle-exclamation mr-1"></i>최근 뉴스를 불러오지 못했습니다.</p>`;
+        return;
+    }
 
     const newsCnt = member.news_30d_count ?? 0;
     const contCnt = member.controversy_news_count ?? 0;
